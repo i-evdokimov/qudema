@@ -50,39 +50,137 @@ if (!fs.existsSync(uploadsDir)) {
 
 app.use('/uploads', express.static(uploadsDir));
 
+const MAX_UPLOAD_FILES = 10;
+const MAX_UPLOAD_FILE_BYTES = 100 * 1024 * 1024;
+const MAX_TOTAL_UPLOAD_BYTES = 300 * 1024 * 1024;
+// Allows room for multipart form fields and boundaries above the 300 MB file total.
+const MAX_MULTIPART_REQUEST_BYTES = 320 * 1024 * 1024;
+
+function getSafeOriginalFileName(originalName) {
+    const decoded = Buffer.from(String(originalName || ''), 'latin1').toString('utf8');
+    const baseName = path.basename(decoded.replace(/\\/g, '/'));
+    const cleaned = baseName.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    return (cleaned || 'file').slice(0, 255);
+}
+
 const storage = multer.diskStorage({
-    destination: (req, file, cb) => cb(null, 'uploads/'),
+    destination: (req, file, cb) => cb(null, uploadsDir),
     filename: (req, file, cb) => {
-        cb(null, Date.now() + '-' + Buffer.from(file.originalname, 'latin1').toString('utf8'));
+        const originalName = getSafeOriginalFileName(file.originalname);
+        const extension = path.extname(originalName).toLowerCase().replace(/[^a-z0-9.]/g, '').slice(0, 16);
+        cb(null, `${crypto.randomUUID()}${extension}`);
     }
 });
+
 const upload = multer({
     storage,
     limits: {
-        fileSize: 10 * 1024 * 1024
+        fileSize: MAX_UPLOAD_FILE_BYTES,
+        files: MAX_UPLOAD_FILES,
+        fieldSize: 1024 * 1024
     }
 });
 
-// Normalize Multer errors so the frontend receives a useful JSON message
-// instead of Express' default HTML error page.
-const handleSingleUpload = (fieldName) => (req, res, next) => {
-    upload.single(fieldName)(req, res, (err) => {
-        if (!err) return next();
+function getRequestUploadedFiles(req) {
+    if (!req.files || Array.isArray(req.files)) return Array.isArray(req.files) ? req.files : [];
+    return [
+        ...(Array.isArray(req.files.files) ? req.files.files : []),
+        ...(Array.isArray(req.files.file) ? req.files.file : [])
+    ];
+}
 
-        if (err instanceof multer.MulterError) {
-            if (err.code === 'LIMIT_FILE_SIZE') {
-                return res.status(413).json({
-                    error: 'Файл превышает максимальный размер 10 МБ.'
+async function removeUploadedFiles(files = []) {
+    await Promise.all((files || []).map(async (file) => {
+        if (!file?.path) return;
+        try {
+            await fs.promises.unlink(file.path);
+        } catch (err) {
+            if (err.code !== 'ENOENT') {
+                console.error('Не удалось удалить временный загруженный файл:', err.message);
+            }
+        }
+    }));
+}
+
+function getUploadUrl(file) {
+    return file ? `/uploads/${file.filename}` : null;
+}
+
+function getSafeUploadPath(fileUrl) {
+    if (typeof fileUrl !== 'string' || !fileUrl.startsWith('/uploads/')) return null;
+    const fileName = path.basename(fileUrl.slice('/uploads/'.length));
+    if (!fileName || fileName === '.' || fileName === '..') return null;
+    const resolved = path.resolve(uploadsDir, fileName);
+    return resolved.startsWith(`${path.resolve(uploadsDir)}${path.sep}`) ? resolved : null;
+}
+
+async function removeStoredUpload(fileUrl) {
+    const fullPath = getSafeUploadPath(fileUrl);
+    if (!fullPath) return;
+    try {
+        await fs.promises.unlink(fullPath);
+    } catch (err) {
+        if (err.code !== 'ENOENT') {
+            console.error('Не удалось удалить файл вложения:', err.message);
+        }
+    }
+}
+
+// Accepts the new `files` field and the old single `file` field for compatibility.
+// Total file bytes are checked after parsing; Nginx separately caps the whole request.
+const handleMultipleUpload = (req, res, next) => {
+    const contentLength = Number(req.headers['content-length'] || 0);
+    if (Number.isFinite(contentLength) && contentLength > MAX_MULTIPART_REQUEST_BYTES) {
+        return res.status(413).json({
+            error: 'Размер запроса превышает 320 МБ. Уменьшите размер или количество файлов.'
+        });
+    }
+
+    upload.fields([
+        { name: 'files', maxCount: MAX_UPLOAD_FILES },
+        { name: 'file', maxCount: 1 }
+    ])(req, res, async (err) => {
+        const files = getRequestUploadedFiles(req);
+
+        if (err) {
+            await removeUploadedFiles(files);
+            if (err instanceof multer.MulterError) {
+                if (err.code === 'LIMIT_FILE_SIZE') {
+                    return res.status(413).json({
+                        error: 'Один файл превышает максимальный размер 100 МБ.'
+                    });
+                }
+                if (err.code === 'LIMIT_FILE_COUNT') {
+                    return res.status(400).json({
+                        error: 'Можно прикрепить не более 10 файлов за одну отправку.'
+                    });
+                }
+                return res.status(400).json({
+                    error: `Не удалось загрузить файлы: ${err.message}`
                 });
             }
 
+            console.error('Ошибка загрузки файлов:', err);
+            return res.status(400).json({ error: 'Не удалось обработать загруженные файлы.' });
+        }
+
+        if (files.length > MAX_UPLOAD_FILES) {
+            await removeUploadedFiles(files);
             return res.status(400).json({
-                error: `Не удалось загрузить файл: ${err.message}`
+                error: 'Можно прикрепить не более 10 файлов за одну отправку.'
             });
         }
 
-        console.error('Ошибка загрузки файла:', err);
-        return res.status(400).json({ error: 'Не удалось обработать загруженный файл.' });
+        const totalBytes = files.reduce((sum, file) => sum + Number(file.size || 0), 0);
+        if (totalBytes > MAX_TOTAL_UPLOAD_BYTES) {
+            await removeUploadedFiles(files);
+            return res.status(413).json({
+                error: 'Общий размер файлов превышает 300 МБ.'
+            });
+        }
+
+        req.uploadedFiles = files;
+        next();
     });
 };
 
@@ -128,6 +226,29 @@ pool.on('error', (err) => {
     console.error('⚠️ Фоновая ошибка пула БД (но сервер работает дальше):', err.message);
 });
 
+// Возвращает связанных родителей для набора учеников без повторов.
+async function getParentsForStudents(studentIds = []) {
+    const ids = [...new Set((studentIds || []).map(Number).filter(id => Number.isInteger(id) && id > 0))];
+    if (ids.length === 0) return [];
+
+    const result = await pool.query(`
+        SELECT
+            p.id,
+            p.telegram_id,
+            p.email,
+            p.first_name,
+            string_agg(DISTINCT child.first_name, ', ' ORDER BY child.first_name) AS child_names
+        FROM parent_child pc
+        JOIN users p ON p.id = pc.parent_id AND p.role = 'parent'
+        JOIN users child ON child.id = pc.child_id AND child.role = 'student'
+        WHERE pc.child_id = ANY($1::integer[])
+        GROUP BY p.id, p.telegram_id, p.email, p.first_name
+        ORDER BY p.id
+    `, [ids]);
+
+    return result.rows;
+}
+
 pool.connect()
     .then(client => {
         console.log('✅ База данных PostgreSQL подключена!');
@@ -149,34 +270,51 @@ bot.on('polling_error', (error) => {
     console.error('❌ TELEGRAM POLLING ERROR:', error.message);
 });
 
-// Telegram — основной канал. Если Telegram не привязан или отправка не удалась,
-// используем электронную почту при наличии адреса и настроенного SMTP.
+// Отправляем уведомление во все доступные каналы независимо друг от друга.
+// Ошибка Telegram не отменяет отправку email и наоборот.
 async function sendUserNotification(user, { subject, text, telegramOptions } = {}) {
+    const tasks = [];
+
     if (user?.telegram_id) {
-        try {
-            await bot.sendMessage(user.telegram_id, text, telegramOptions || {});
-            return 'telegram';
-        } catch (err) {
-            console.error(`Не удалось отправить Telegram-уведомление пользователю ${user.id || ''}:`, err.message);
-        }
+        tasks.push({
+            channel: 'telegram',
+            run: () => bot.sendMessage(user.telegram_id, text, telegramOptions || {})
+        });
     }
 
     if (user?.email && process.env.SMTP_USER && process.env.SMTP_PASS && MAIL_FROM) {
-        try {
-            await transporter.sendMail({
+        tasks.push({
+            channel: 'email',
+            run: () => transporter.sendMail({
                 from: MAIL_FROM,
                 to: user.email,
                 subject: subject || 'Уведомление QUDEMA',
                 text
-            });
-            return 'email';
-        } catch (err) {
-            console.error(`Не удалось отправить email пользователю ${user.id || user.email}:`, err.message);
-        }
+            })
+        });
     }
 
-    console.warn(`Для пользователя ${user?.id || user?.email || 'unknown'} нет доступного канала уведомления.`);
-    return 'unavailable';
+    if (tasks.length === 0) {
+        console.warn(`Для пользователя ${user?.id || user?.email || 'unknown'} нет доступного канала уведомления.`);
+        return 'unavailable';
+    }
+
+    const results = await Promise.allSettled(tasks.map(task => task.run()));
+    const sentChannels = [];
+
+    results.forEach((result, index) => {
+        const channel = tasks[index].channel;
+        if (result.status === 'fulfilled') {
+            sentChannels.push(channel);
+        } else {
+            console.error(
+                `Не удалось отправить ${channel}-уведомление пользователю ${user.id || user.email || ''}:`,
+                result.reason?.message || result.reason
+            );
+        }
+    });
+
+    return sentChannels.length > 0 ? sentChannels.join('+') : 'failed';
 }
 
 // меню бота
@@ -260,8 +398,41 @@ bot.onText(/\/link/, async (msg) => {
 
 // Кнопки бота
 bot.on('callback_query', async (q) => {
-    const chatId = q.message.chat.id;
-    const data = q.data;
+    const data = String(q.data || '');
+
+    // Старые сообщения с inline-кнопками больше не могут менять посещаемость.
+    // Любой ответ на перекличку принимается исключительно через сайт.
+    if (data.startsWith('att_yes_') || data.startsWith('att_no_') || data.startsWith('reason_')) {
+        try {
+            await bot.answerCallbackQuery(q.id, {
+                text: 'Посещаемость можно подтвердить только в личном кабинете на сайте.'
+            });
+        } catch (err) {
+            console.error('Не удалось обработать устаревшую кнопку посещаемости:', err.message);
+        }
+
+        if (q.message?.chat?.id && q.message?.message_id) {
+            try {
+                await bot.editMessageText(
+                    `Эти кнопки больше не активны. Откройте личный кабинет и ответьте на перекличку: ${FRONTEND_URL}/dashboard`,
+                    {
+                        chat_id: q.message.chat.id,
+                        message_id: q.message.message_id,
+                        reply_markup: { inline_keyboard: [] }
+                    }
+                );
+            } catch (err) {
+                // Сообщение могло быть изменено ранее; главное — callback не меняет БД.
+            }
+        }
+        return;
+    }
+
+    const chatId = q.message?.chat?.id;
+    if (!chatId) {
+        try { await bot.answerCallbackQuery(q.id); } catch (_) {}
+        return;
+    }
 
     try {
         const userCheck = await pool.query('SELECT * FROM users WHERE telegram_id = $1', [chatId]);
@@ -274,125 +445,7 @@ bot.on('callback_query', async (q) => {
 
         const userId = user.id;
 
-        if (data.startsWith('att_yes_') || data.startsWith('att_no_')) {
-            const [, action, rawSessionId] = data.split('_');
-            const sessionId = Number(rawSessionId);
-
-            if (!Number.isInteger(sessionId) || sessionId <= 0) {
-                await bot.answerCallbackQuery(q.id, { text: 'Некорректный опрос.' });
-                return;
-            }
-
-            const attendanceRes = await pool.query(`
-                SELECT
-                    a.id,
-                    a.group_id,
-                    a.status,
-                    s.status AS session_status
-                FROM attendance a
-                JOIN attendance_sessions s ON s.id = a.session_id
-                WHERE a.session_id = $1
-                AND a.student_id = $2
-            `, [sessionId, userId]);
-
-            if (attendanceRes.rows.length === 0) {
-                await bot.answerCallbackQuery(q.id, { text: 'Опрос для вас не найден.' });
-                return;
-            }
-
-            const attendance = attendanceRes.rows[0];
-
-            if (attendance.session_status !== 'active') {
-                await bot.answerCallbackQuery(q.id, { text: 'Этот опрос уже закрыт.' });
-                return;
-            }
-
-            if (attendance.status !== 'pending') {
-                await bot.answerCallbackQuery(q.id, { text: 'Ваш ответ уже сохранен.' });
-                return;
-            }
-
-            if (action === 'yes') {
-                await pool.query(`
-                    UPDATE attendance
-                    SET status = 'confirmed', updated_at = CURRENT_TIMESTAMP
-                    WHERE id = $1 AND status = 'pending'
-                `, [attendance.id]);
-
-                await bot.answerCallbackQuery(q.id, { text: 'Ответ сохранен.' });
-                await bot.editMessageText(
-                    '✅ Вы подтвердили свое участие в занятии. Приятного урока!',
-                    { chat_id: chatId, message_id: q.message.message_id }
-                );
-
-                await sendAttendanceStatusToTeacher(sessionId);
-            } else {
-                await bot.answerCallbackQuery(q.id, { text: 'Выберите причину пропуска.' });
-                await bot.editMessageText(
-                    '🥺 Очень жаль. Укажите, пожалуйста, причину пропуска занятия:',
-                    {
-                        chat_id: chatId,
-                        message_id: q.message.message_id,
-                        reply_markup: {
-                            inline_keyboard: [
-                                [{ text: '🤒 Заболел(а)', callback_data: `reason_sick_${sessionId}` }],
-                                [{ text: '📚 Занят(а) в школе / ВУЗе', callback_data: `reason_school_${sessionId}` }],
-                                [{ text: '🤷 Другая причина', callback_data: `reason_other_${sessionId}` }]
-                            ]
-                        }
-                    }
-                );
-            }
-        }
-
-        if (data.startsWith('reason_')) {
-            const [, reasonType, rawSessionId] = data.split('_');
-            const sessionId = Number(rawSessionId);
-
-            if (!Number.isInteger(sessionId) || sessionId <= 0) {
-                await bot.answerCallbackQuery(q.id, { text: 'Некорректный опрос.' });
-                return;
-            }
-
-            let readableReason = 'Другая причина';
-            if (reasonType === 'sick') readableReason = 'Заболел(а)';
-            if (reasonType === 'school') readableReason = 'Занят(а) в школе / ВУЗе';
-
-            const attendanceRes = await pool.query(`
-                SELECT a.id, a.group_id, a.status, s.status AS session_status
-                FROM attendance a
-                JOIN attendance_sessions s ON s.id = a.session_id
-                WHERE a.session_id = $1
-                AND a.student_id = $2
-            `, [sessionId, userId]);
-
-            if (attendanceRes.rows.length === 0) {
-                await bot.answerCallbackQuery(q.id, { text: 'Опрос для вас не найден.' });
-                return;
-            }
-
-            const attendance = attendanceRes.rows[0];
-
-            if (attendance.session_status !== 'active' || attendance.status !== 'pending') {
-                await bot.answerCallbackQuery(q.id, { text: 'Этот опрос уже закрыт.' });
-                return;
-            }
-
-            await pool.query(`
-                UPDATE attendance
-                SET status = 'absent', reason = $1, updated_at = CURRENT_TIMESTAMP
-                WHERE id = $2 AND status = 'pending'
-            `, [readableReason, attendance.id]);
-
-            await bot.answerCallbackQuery(q.id, { text: 'Причина сохранена.' });
-            await bot.editMessageText(
-                `👌 Причина принята (${readableReason}). Преподаватель уведомлен.`,
-                { chat_id: chatId, message_id: q.message.message_id }
-            );
-
-            await sendAttendanceStatusToTeacher(sessionId);
-        }
-
+        // Attendance callbacks are intentionally not handled here.
 
         if (data.startsWith('role_')) {
             const selectedRole = data.split('_')[1];
@@ -1067,21 +1120,26 @@ app.post('/api/teacher/start-attendance', authenticateToken, async (req, res) =>
 
         await client.query('COMMIT');
 
-        for (const student of studentsRes.rows) {
-            const messageText = `Подтверждение занятия для ${student.first_name}. Пожалуйста, откройте личный кабинет и подтвердите присутствие: ${FRONTEND_URL}/dashboard`;
-            await sendUserNotification(student, {
-                subject: 'Подтвердите присутствие на занятии',
-                text: messageText,
-                telegramOptions: {
-                    reply_markup: {
-                        inline_keyboard: [[
-                            { text: '✅ Я приду', callback_data: `att_yes_${session.id}` },
-                            { text: '❌ Не смогу', callback_data: `att_no_${session.id}` }
-                        ]]
-                    }
-                }
-            });
+        let parentRecipients = [];
+        try {
+            parentRecipients = await getParentsForStudents(studentsRes.rows.map(student => student.id));
+        } catch (parentLookupError) {
+            console.error('Не удалось найти родителей для уведомления о перекличке:', parentLookupError.message);
         }
+
+        const notificationTasks = studentsRes.rows.map(student => sendUserNotification(student, {
+            subject: 'Подтвердите присутствие на занятии',
+            text: `Подтверждение занятия для ${student.first_name}. Ответить можно только в личном кабинете на сайте: ${FRONTEND_URL}/dashboard`
+        }));
+
+        for (const parent of parentRecipients) {
+            notificationTasks.push(sendUserNotification(parent, {
+                subject: 'Перекличка — уведомление родителю',
+                text: `Для ученика ${parent.child_names || 'из вашей семьи'} запущена перекличка. Ответ должен дать сам ученик в личном кабинете. Посмотреть информацию можно на сайте: ${FRONTEND_URL}/dashboard`
+            }));
+        }
+
+        await Promise.all(notificationTasks);
 
         res.json({
             success: true,
@@ -1468,6 +1526,24 @@ app.post('/api/student/submit-attendance', authenticateToken, async (req, res) =
 
         await sendAttendanceStatusToTeacher(sessionId);
 
+        try {
+            const studentRes = await pool.query(
+                'SELECT first_name FROM users WHERE id = $1',
+                [studentId]
+            );
+            const studentName = studentRes.rows[0]?.first_name || 'Ученик';
+            const statusText = status === 'confirmed'
+                ? 'подтвердил(а) присутствие на занятии'
+                : `сообщил(а), что не сможет присутствовать${reason ? ` (причина: ${reason})` : ''}`;
+            const parents = await getParentsForStudents([studentId]);
+            await Promise.all(parents.map(parent => sendUserNotification(parent, {
+                subject: 'Ответ ребёнка на перекличку',
+                text: `${studentName} ${statusText}. Подробности доступны в родительском кабинете: ${FRONTEND_URL}/dashboard`
+            })));
+        } catch (parentNotifyError) {
+            console.error('Не удалось уведомить родителей об ответе на перекличку:', parentNotifyError.message);
+        }
+
         res.json({ success: true, attendance: updateRes.rows[0] });
     } catch (err) {
         console.error('Ошибка подтверждения посещаемости:', err);
@@ -1623,6 +1699,31 @@ app.get('/api/parent/dashboard', authenticateToken, async (req, res) => {
                 h.description,
                 h.deadline,
                 h.file_url,
+                COALESCE(
+                    (
+                        SELECT json_agg(
+                            json_build_object(
+                                'id', ha.id,
+                                'file_url', ha.file_url,
+                                'original_name', ha.original_name,
+                                'mime_type', ha.mime_type,
+                                'size_bytes', ha.size_bytes
+                            ) ORDER BY ha.id
+                        )
+                        FROM homework_attachments ha
+                        WHERE ha.homework_id = h.id
+                    ),
+                    CASE
+                        WHEN h.file_url IS NULL THEN '[]'::json
+                        ELSE json_build_array(json_build_object(
+                            'id', NULL,
+                            'file_url', h.file_url,
+                            'original_name', regexp_replace(h.file_url, '^.*/', ''),
+                            'mime_type', NULL,
+                            'size_bytes', 0
+                        ))
+                    END
+                ) AS teacher_files,
                 h.group_id,
                 g.name AS group_name,
                 s.status,
@@ -1784,7 +1885,32 @@ app.get('/api/students', authenticateToken, async (req, res) => {
                     h.title,
                     s.status,
                     s.submission_link,
-                    s.submission_file_url AS student_file
+                    s.submission_file_url AS student_file,
+                    COALESCE(
+                        (
+                            SELECT json_agg(
+                                json_build_object(
+                                    'id', sa.id,
+                                    'file_url', sa.file_url,
+                                    'original_name', sa.original_name,
+                                    'mime_type', sa.mime_type,
+                                    'size_bytes', sa.size_bytes
+                                ) ORDER BY sa.id
+                            )
+                            FROM submission_attachments sa
+                            WHERE sa.homework_id = h.id AND sa.student_id = $1
+                        ),
+                        CASE
+                            WHEN s.submission_file_url IS NULL THEN '[]'::json
+                            ELSE json_build_array(json_build_object(
+                                'id', NULL,
+                                'file_url', s.submission_file_url,
+                                'original_name', regexp_replace(s.submission_file_url, '^.*/', ''),
+                                'mime_type', NULL,
+                                'size_bytes', 0
+                            ))
+                        END
+                    ) AS student_files
                 FROM homeworks h
 
                 LEFT JOIN submissions s
@@ -2192,7 +2318,7 @@ app.put('/api/students/:id/lives', authenticateToken, async (req, res) => {
         }
 
         const updateRes = await pool.query(
-            "UPDATE users SET lives = $1 WHERE id = $2 AND role = 'student' RETURNING telegram_id, first_name",
+            "UPDATE users SET lives = $1 WHERE id = $2 AND role = 'student' RETURNING id, telegram_id, email, first_name",
             [lives, studentId]
         );
 
@@ -2202,16 +2328,21 @@ app.put('/api/students/:id/lives', authenticateToken, async (req, res) => {
 
         const student = updateRes.rows[0];
 
-        if (student.telegram_id) {
-            const heartEmojis = '❤️'.repeat(lives) || '💀 (0)';
-            try {
-                await bot.sendMessage(
-                    student.telegram_id, 
-                    `📢 Преподаватель изменил количество твоих жизней!\nТеперь у тебя: ${heartEmojis}`
-                );
-            } catch (err) {
-                console.error('Ошибка отправки уведомления ботом:', err.message);
-            }
+        const heartEmojis = '❤️'.repeat(lives) || '💀 (0)';
+        const livesMessage = `Преподаватель изменил количество жизней. Теперь у ученика: ${heartEmojis}`;
+        await sendUserNotification(student, {
+            subject: 'Изменение количества жизней QUDEMA',
+            text: livesMessage
+        });
+
+        try {
+            const parents = await getParentsForStudents([studentId]);
+            await Promise.all(parents.map(parent => sendUserNotification(parent, {
+                subject: 'Изменение количества жизней у ребёнка',
+                text: `${student.first_name}: ${livesMessage} Подробности доступны в родительском кабинете: ${FRONTEND_URL}/dashboard`
+            })));
+        } catch (parentNotifyError) {
+            console.error('Не удалось уведомить родителей об изменении жизней:', parentNotifyError.message);
         }
 
         res.json({ success: true, lives });
@@ -2249,28 +2380,302 @@ app.post('/api/update-class-link', authenticateToken, async (req, res) => {
 });
 
 // СОЗДАНИЕ ДЗ УЧИТЕЛЕМ
-app.post('/api/homeworks/create', authenticateToken, handleSingleUpload('file'), async (req, res) => {
-    const { groupId, title, description, deadline } = req.body;
-    const teacherId = req.user.id; 
-    const fileUrl = req.file ? `/uploads/${req.file.filename}` : null;
-
-    if (req.user.role !== 'teacher') return res.status(403).json({ error: 'Доступ только для преподавателя.' });
-    const parsedGroupId = Number(groupId);
-    if (!Number.isInteger(parsedGroupId) || parsedGroupId <= 0 || !String(title || '').trim()) {
-        return res.status(400).json({ error: 'Укажите группу и название задания.' });
+// ИСТОРИЯ ДОМАШНИХ ЗАДАНИЙ ПРЕПОДАВАТЕЛЯ
+app.get('/api/teacher/homeworks', authenticateToken, async (req, res) => {
+    if (req.user.role !== 'teacher') {
+        return res.status(403).json({ error: 'Доступ только для преподавателя.' });
     }
 
     try {
-        const ownedGroup = await pool.query(
-            'SELECT 1 FROM groups WHERE id = $1 AND teacher_id = $2',
+        const result = await pool.query(`
+            SELECT
+                h.id,
+                h.group_id,
+                g.name AS group_name,
+                h.title,
+                h.description,
+                h.deadline,
+                h.file_url,
+                COALESCE(
+                    (
+                        SELECT json_agg(
+                            json_build_object(
+                                'id', ha.id,
+                                'file_url', ha.file_url,
+                                'original_name', ha.original_name,
+                                'mime_type', ha.mime_type,
+                                'size_bytes', ha.size_bytes
+                            ) ORDER BY ha.id
+                        )
+                        FROM homework_attachments ha
+                        WHERE ha.homework_id = h.id
+                    ),
+                    CASE
+                        WHEN h.file_url IS NULL THEN '[]'::json
+                        ELSE json_build_array(json_build_object(
+                            'id', NULL,
+                            'file_url', h.file_url,
+                            'original_name', regexp_replace(h.file_url, '^.*/', ''),
+                            'mime_type', NULL,
+                            'size_bytes', 0
+                        ))
+                    END
+                ) AS attachments
+            FROM homeworks h
+            JOIN groups g ON g.id = h.group_id
+            WHERE h.created_by = $1
+              AND g.teacher_id = $1
+            ORDER BY h.id DESC
+        `, [req.user.id]);
+
+        res.json(result.rows);
+    } catch (err) {
+        console.error('Ошибка получения истории домашних заданий:', err);
+        res.status(500).json({ error: 'Не удалось загрузить историю заданий.' });
+    }
+});
+
+// РЕДАКТИРОВАНИЕ ДОМАШНЕГО ЗАДАНИЯ ПРЕПОДАВАТЕЛЕМ
+app.patch('/api/teacher/homeworks/:homeworkId', authenticateToken, handleMultipleUpload, async (req, res) => {
+    if (req.user.role !== 'teacher') {
+        await removeUploadedFiles(req.uploadedFiles);
+        return res.status(403).json({ error: 'Доступ только для преподавателя.' });
+    }
+
+    const homeworkId = Number(req.params.homeworkId);
+    const title = typeof req.body.title === 'string' ? req.body.title.trim() : '';
+    const description = typeof req.body.description === 'string' ? req.body.description : '';
+    const deadline = typeof req.body.deadline === 'string' && req.body.deadline.trim()
+        ? req.body.deadline.trim()
+        : null;
+    const files = req.uploadedFiles || [];
+
+    let removeAttachmentIds = [];
+    try {
+        const rawRemoveIds = req.body.removeAttachmentIds;
+        if (typeof rawRemoveIds === 'string' && rawRemoveIds.trim()) {
+            const parsed = JSON.parse(rawRemoveIds);
+            if (!Array.isArray(parsed)) throw new Error('removeAttachmentIds must be an array');
+            removeAttachmentIds = parsed.map(Number);
+            if (removeAttachmentIds.some(id => !Number.isInteger(id) || id <= 0)) {
+                throw new Error('Некорректный список вложений.');
+            }
+        }
+    } catch (err) {
+        await removeUploadedFiles(files);
+        return res.status(400).json({ error: 'Некорректный список файлов для удаления.' });
+    }
+
+    if (!Number.isInteger(homeworkId) || homeworkId <= 0 || !title || title.length > 250) {
+        await removeUploadedFiles(files);
+        return res.status(400).json({ error: 'Укажите корректное название задания.' });
+    }
+
+    let client;
+    let removedFiles = [];
+    let groupId = null;
+    let committed = false;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+
+        const homeworkRes = await client.query(`
+            SELECT h.id, h.group_id, g.name AS group_name
+            FROM homeworks h
+            JOIN groups g ON g.id = h.group_id
+            WHERE h.id = $1
+              AND h.created_by = $2
+              AND g.teacher_id = $2
+            FOR UPDATE OF h
+        `, [homeworkId, req.user.id]);
+
+        if (homeworkRes.rowCount === 0) {
+            await client.query('ROLLBACK');
+            await removeUploadedFiles(files);
+            return res.status(404).json({ error: 'Задание не найдено или не принадлежит вам.' });
+        }
+        groupId = Number(homeworkRes.rows[0].group_id);
+
+        if (removeAttachmentIds.length > 0) {
+            const uniqueRemoveIds = [...new Set(removeAttachmentIds)];
+            const removeRes = await client.query(`
+                SELECT id, file_url
+                FROM homework_attachments
+                WHERE homework_id = $1 AND id = ANY($2::bigint[])
+                FOR UPDATE
+            `, [homeworkId, uniqueRemoveIds]);
+
+            if (removeRes.rowCount !== uniqueRemoveIds.length) {
+                await client.query('ROLLBACK');
+                await removeUploadedFiles(files);
+                return res.status(400).json({ error: 'Одно или несколько вложений не найдены в этом задании.' });
+            }
+
+            removedFiles = removeRes.rows.map(row => row.file_url);
+            await client.query(
+                'DELETE FROM homework_attachments WHERE homework_id = $1 AND id = ANY($2::bigint[])',
+                [homeworkId, uniqueRemoveIds]
+            );
+        }
+
+        const keptAttachmentsRes = await client.query(
+            'SELECT COUNT(*)::int AS total FROM homework_attachments WHERE homework_id = $1',
+            [homeworkId]
+        );
+        const finalAttachmentCount = Number(keptAttachmentsRes.rows[0]?.total || 0) + files.length;
+        if (finalAttachmentCount > MAX_UPLOAD_FILES) {
+            await client.query('ROLLBACK');
+            await removeUploadedFiles(files);
+            return res.status(400).json({
+                error: `В задании может быть не более ${MAX_UPLOAD_FILES} файлов. Сначала удалите лишние вложения.`
+            });
+        }
+
+        for (const file of files) {
+            await client.query(`
+                INSERT INTO homework_attachments
+                    (homework_id, file_url, original_name, mime_type, size_bytes)
+                VALUES ($1, $2, $3, $4, $5)
+            `, [
+                homeworkId,
+                getUploadUrl(file),
+                getSafeOriginalFileName(file.originalname),
+                file.mimetype || null,
+                Number(file.size || 0)
+            ]);
+        }
+
+        await client.query(`
+            UPDATE homeworks
+            SET title = $1,
+                description = $2,
+                deadline = $3,
+                file_url = (
+                    SELECT ha.file_url
+                    FROM homework_attachments ha
+                    WHERE ha.homework_id = $4
+                    ORDER BY ha.id
+                    LIMIT 1
+                )
+            WHERE id = $4 AND created_by = $5
+        `, [title, description || null, deadline, homeworkId, req.user.id]);
+
+        await client.query('COMMIT');
+        committed = true;
+
+        for (const fileUrl of removedFiles) {
+            await removeStoredUpload(fileUrl);
+        }
+
+        const studentsRes = await pool.query(`
+            SELECT DISTINCT u.id, u.telegram_id, u.email, u.first_name
+            FROM users u
+            WHERE u.role = 'student'
+              AND (
+                EXISTS (SELECT 1 FROM student_groups sg WHERE sg.student_id = u.id AND sg.group_id = $1)
+                OR (
+                    NOT EXISTS (SELECT 1 FROM student_groups sg2 WHERE sg2.student_id = u.id)
+                    AND u.group_id = $1
+                )
+              )
+        `, [groupId]);
+        let parents = [];
+        try {
+            parents = await getParentsForStudents(studentsRes.rows.map(student => student.id));
+        } catch (parentLookupError) {
+            console.error('Не удалось найти родителей для уведомления об обновлении задания:', parentLookupError.message);
+        }
+        const message = `Преподаватель обновил домашнее задание «${title}». Проверьте описание, вложения и срок сдачи в личном кабинете: ${FRONTEND_URL}/dashboard`;
+        await Promise.all([
+            ...studentsRes.rows.map(student => sendUserNotification(student, {
+                subject: `Обновлено домашнее задание: ${title}`,
+                text: message
+            })),
+            ...parents.map(parent => sendUserNotification(parent, {
+                subject: `Обновлено домашнее задание: ${title}`,
+                text: `В группе вашего ребёнка обновлено задание «${title}». Подробности доступны в родительском кабинете: ${FRONTEND_URL}/dashboard`
+            }))
+        ]);
+
+        res.json({ success: true, message: 'Задание обновлено.' });
+    } catch (err) {
+        if (!committed) {
+            if (client) {
+                try { await client.query('ROLLBACK'); } catch (_) {}
+            }
+            await removeUploadedFiles(files);
+        }
+        console.error('Ошибка редактирования домашнего задания:', err);
+        if (committed) {
+            return res.status(200).json({
+                success: true,
+                message: 'Задание обновлено, но уведомления могли отправиться не всем пользователям.'
+            });
+        }
+        res.status(500).json({ error: 'Не удалось обновить домашнее задание.' });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+// СОЗДАНИЕ ДЗ УЧИТЕЛЕМ
+app.post('/api/homeworks/create', authenticateToken, handleMultipleUpload, async (req, res) => {
+    const files = req.uploadedFiles || [];
+    const { groupId, title, description, deadline } = req.body;
+    const teacherId = req.user.id;
+
+    if (req.user.role !== 'teacher') {
+        await removeUploadedFiles(files);
+        return res.status(403).json({ error: 'Доступ только для преподавателя.' });
+    }
+
+    const parsedGroupId = Number(groupId);
+    const normalizedTitle = String(title || '').trim();
+    if (!Number.isInteger(parsedGroupId) || parsedGroupId <= 0 || !normalizedTitle) {
+        await removeUploadedFiles(files);
+        return res.status(400).json({ error: 'Укажите группу и название задания.' });
+    }
+
+    let client;
+    let committed = false;
+    let homeworkId = null;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const ownedGroup = await client.query(
+            'SELECT id, name FROM groups WHERE id = $1 AND teacher_id = $2',
             [parsedGroupId, teacherId]
         );
-        if (ownedGroup.rowCount === 0) return res.status(404).json({ error: 'Группа не найдена или не принадлежит вам.' });
+        if (ownedGroup.rowCount === 0) {
+            await client.query('ROLLBACK');
+            await removeUploadedFiles(files);
+            return res.status(404).json({ error: 'Группа не найдена или не принадлежит вам.' });
+        }
 
-        await pool.query(
-            'INSERT INTO homeworks (created_by, group_id, title, description, file_url, deadline) VALUES ($1, $2, $3, $4, $5, $6)',
-            [teacherId, parsedGroupId, String(title).trim(), description, fileUrl, deadline || null]
-        );
+        const firstFileUrl = getUploadUrl(files[0]);
+        const homeworkRes = await client.query(`
+            INSERT INTO homeworks (created_by, group_id, title, description, file_url, deadline)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING id
+        `, [teacherId, parsedGroupId, normalizedTitle, description || null, firstFileUrl, deadline || null]);
+        homeworkId = Number(homeworkRes.rows[0].id);
+
+        for (const file of files) {
+            await client.query(`
+                INSERT INTO homework_attachments
+                    (homework_id, file_url, original_name, mime_type, size_bytes)
+                VALUES ($1, $2, $3, $4, $5)
+            `, [
+                homeworkId,
+                getUploadUrl(file),
+                getSafeOriginalFileName(file.originalname),
+                file.mimetype || null,
+                Number(file.size || 0)
+            ]);
+        }
+
+        await client.query('COMMIT');
+        committed = true;
 
         const studentsRes = await pool.query(`
             SELECT DISTINCT u.id, u.telegram_id, u.email, u.first_name
@@ -2284,18 +2689,44 @@ app.post('/api/homeworks/create', authenticateToken, handleSingleUpload('file'),
                 )
               )
         `, [parsedGroupId]);
+        let parents = [];
+        try {
+            parents = await getParentsForStudents(studentsRes.rows.map(student => student.id));
+        } catch (parentLookupError) {
+            console.error('Не удалось найти родителей для уведомления о новом задании:', parentLookupError.message);
+        }
+        const message = `В группе «${ownedGroup.rows[0].name}» опубликовано новое домашнее задание: ${normalizedTitle}. Откройте личный кабинет, чтобы посмотреть описание, файлы и срок сдачи: ${FRONTEND_URL}/dashboard`;
 
-        for (const student of studentsRes.rows) {
-            await sendUserNotification(student, {
-                subject: `Новое домашнее задание: ${String(title).trim()}`,
-                text: `В группе опубликовано новое домашнее задание: ${String(title).trim()}. Откройте личный кабинет, чтобы посмотреть описание и срок сдачи: ${FRONTEND_URL}/dashboard`
+        await Promise.all([
+            ...studentsRes.rows.map(student => sendUserNotification(student, {
+                subject: `Новое домашнее задание: ${normalizedTitle}`,
+                text: message
+            })),
+            ...parents.map(parent => sendUserNotification(parent, {
+                subject: `Новое домашнее задание: ${normalizedTitle}`,
+                text: `В группе вашего ребёнка «${ownedGroup.rows[0].name}» опубликовано задание «${normalizedTitle}». Подробности доступны в родительском кабинете: ${FRONTEND_URL}/dashboard`
+            }))
+        ]);
+
+        res.json({ success: true, homeworkId, message: 'Задание создано и отправлено ученикам группы!' });
+    } catch (err) {
+        if (!committed) {
+            if (client) {
+                try { await client.query('ROLLBACK'); } catch (_) {}
+            }
+            await removeUploadedFiles(files);
+        }
+        console.error('Ошибка создания домашнего задания:', err);
+        if (committed) {
+            return res.status(201).json({
+                success: true,
+                homeworkId,
+                message: 'Задание создано, но уведомления могли отправиться не всем пользователям.'
             });
         }
-
-        res.json({ success: true, message: 'Задание создано и отправлено ученикам группы!' });
-    } catch (err) {
-        console.error(err);
         res.status(500).json({ error: 'Ошибка создания задания' });
+    } finally {
+        if (client) client.release();
     }
 });
 
@@ -2344,12 +2775,22 @@ app.post('/api/teacher/groups/:groupId/materials', authenticateToken, async (req
                 OR (NOT EXISTS (SELECT 1 FROM student_groups sg2 WHERE sg2.student_id = u.id) AND u.group_id = $1)
             )
         `, [groupId]);
-        for (const student of students.rows) {
-            await sendUserNotification(student, {
+        let parents = [];
+        try {
+            parents = await getParentsForStudents(students.rows.map(student => student.id));
+        } catch (parentLookupError) {
+            console.error('Не удалось найти родителей для уведомления о новом материале:', parentLookupError.message);
+        }
+        await Promise.all([
+            ...students.rows.map(student => sendUserNotification(student, {
                 subject: `Новый материал: ${title}`,
                 text: `В группе «${owned.rows[0].name}» появился новый материал: ${title}. Открыть личный кабинет: ${FRONTEND_URL}/dashboard`
-            });
-        }
+            })),
+            ...parents.map(parent => sendUserNotification(parent, {
+                subject: `Новый материал: ${title}`,
+                text: `В группе вашего ребёнка «${owned.rows[0].name}» появился новый материал: ${title}. Подробности доступны в родительском кабинете: ${FRONTEND_URL}/dashboard`
+            }))
+        ]);
         res.status(201).json({ success: true, material: result.rows[0] });
     } catch (err) {
         console.error('Ошибка добавления материала:', err);
@@ -2461,6 +2902,31 @@ app.get('/api/student/homeworks', authenticateToken, async (req, res) => {
                 h.title,
                 h.description,
                 h.file_url AS teacher_file,
+                COALESCE(
+                    (
+                        SELECT json_agg(
+                            json_build_object(
+                                'id', ha.id,
+                                'file_url', ha.file_url,
+                                'original_name', ha.original_name,
+                                'mime_type', ha.mime_type,
+                                'size_bytes', ha.size_bytes
+                            ) ORDER BY ha.id
+                        )
+                        FROM homework_attachments ha
+                        WHERE ha.homework_id = h.id
+                    ),
+                    CASE
+                        WHEN h.file_url IS NULL THEN '[]'::json
+                        ELSE json_build_array(json_build_object(
+                            'id', NULL,
+                            'file_url', h.file_url,
+                            'original_name', regexp_replace(h.file_url, '^.*/', ''),
+                            'mime_type', NULL,
+                            'size_bytes', 0
+                        ))
+                    END
+                ) AS teacher_files,
                 h.deadline,
                 h.group_id,
                 g.name AS group_name,
@@ -2468,6 +2934,31 @@ app.get('/api/student/homeworks', authenticateToken, async (req, res) => {
                 s.status,
                 s.submission_link,
                 s.submission_file_url AS student_file,
+                COALESCE(
+                    (
+                        SELECT json_agg(
+                            json_build_object(
+                                'id', sa.id,
+                                'file_url', sa.file_url,
+                                'original_name', sa.original_name,
+                                'mime_type', sa.mime_type,
+                                'size_bytes', sa.size_bytes
+                            ) ORDER BY sa.id
+                        )
+                        FROM submission_attachments sa
+                        WHERE sa.homework_id = h.id AND sa.student_id = $1
+                    ),
+                    CASE
+                        WHEN s.submission_file_url IS NULL THEN '[]'::json
+                        ELSE json_build_array(json_build_object(
+                            'id', NULL,
+                            'file_url', s.submission_file_url,
+                            'original_name', regexp_replace(s.submission_file_url, '^.*/', ''),
+                            'mime_type', NULL,
+                            'size_bytes', 0
+                        ))
+                    END
+                ) AS student_files,
                 s.feedback
 
             FROM homeworks h
@@ -2514,27 +3005,34 @@ app.get('/api/student/homeworks', authenticateToken, async (req, res) => {
 });
 
 // СДАЧА РЕШЕНИЯ УЧЕНИКОМ
-app.post('/api/submissions/submit', authenticateToken, handleSingleUpload('file'), async (req, res) => {
+app.post('/api/submissions/submit', authenticateToken, handleMultipleUpload, async (req, res) => {
+    const files = req.uploadedFiles || [];
     if (req.user.role !== 'student') {
+        await removeUploadedFiles(files);
         return res.status(403).json({ error: 'Доступ только для учеников' });
     }
 
     const homeworkId = Number(req.body.homeworkId);
     const link = typeof req.body.link === 'string' ? req.body.link.trim() : '';
     const studentId = req.user.id;
-    const fileUrl = req.file ? `/uploads/${req.file.filename}` : null;
+    const firstFileUrl = getUploadUrl(files[0]);
 
     if (!Number.isInteger(homeworkId) || homeworkId <= 0) {
+        await removeUploadedFiles(files);
         return res.status(400).json({ error: 'Некорректное домашнее задание.' });
     }
 
-    if (!link && !fileUrl) {
-        return res.status(400).json({ error: 'Добавьте ссылку или файл.' });
+    if (!link && files.length === 0) {
+        await removeUploadedFiles(files);
+        return res.status(400).json({ error: 'Добавьте ссылку или хотя бы один файл.' });
     }
 
-            const homeworkCheck = await pool.query(`
-            SELECT h.id
+    let homeworkCheck;
+    try {
+        homeworkCheck = await pool.query(`
+            SELECT h.id, h.title, h.created_by, g.teacher_id
             FROM homeworks h
+            JOIN groups g ON g.id = h.group_id
             WHERE h.id = $1
               AND (
                   EXISTS (
@@ -2543,10 +3041,7 @@ app.post('/api/submissions/submit', authenticateToken, handleSingleUpload('file'
                       WHERE sg.student_id = $2
                         AND sg.group_id = h.group_id
                   )
-
-                  OR
-
-                  (
+                  OR (
                       NOT EXISTS (
                           SELECT 1
                           FROM student_groups sg2
@@ -2561,28 +3056,117 @@ app.post('/api/submissions/submit', authenticateToken, handleSingleUpload('file'
               )
             LIMIT 1
         `, [homeworkId, studentId]);
+    } catch (err) {
+        await removeUploadedFiles(files);
+        console.error('Ошибка проверки доступа к домашнему заданию:', err);
+        return res.status(500).json({ error: 'Не удалось проверить доступ к заданию.' });
+    }
 
-        if (homeworkCheck.rowCount === 0) {
-            return res.status(403).json({
-                error: 'У вас нет доступа к этому домашнему заданию.'
+    if (homeworkCheck.rowCount === 0) {
+        await removeUploadedFiles(files);
+        return res.status(403).json({ error: 'У вас нет доступа к этому домашнему заданию.' });
+    }
+
+    let client;
+    let oldFiles = [];
+    let committed = false;
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+
+        const previousFilesRes = await client.query(`
+            SELECT file_url
+            FROM submission_attachments
+            WHERE homework_id = $1 AND student_id = $2
+            FOR UPDATE
+        `, [homeworkId, studentId]);
+        oldFiles = previousFilesRes.rows.map(row => row.file_url);
+
+        await client.query(`
+            INSERT INTO submissions (homework_id, student_id, submission_link, submission_file_url, status)
+            VALUES ($1, $2, $3, $4, 'submitted')
+            ON CONFLICT (homework_id, student_id)
+            DO UPDATE SET
+                submission_link = EXCLUDED.submission_link,
+                submission_file_url = EXCLUDED.submission_file_url,
+                status = 'submitted',
+                feedback = NULL,
+                updated_at = CURRENT_TIMESTAMP
+        `, [homeworkId, studentId, link || null, firstFileUrl]);
+
+        await client.query(
+            'DELETE FROM submission_attachments WHERE homework_id = $1 AND student_id = $2',
+            [homeworkId, studentId]
+        );
+
+        for (const file of files) {
+            await client.query(`
+                INSERT INTO submission_attachments
+                    (homework_id, student_id, file_url, original_name, mime_type, size_bytes)
+                VALUES ($1, $2, $3, $4, $5, $6)
+            `, [
+                homeworkId,
+                studentId,
+                getUploadUrl(file),
+                getSafeOriginalFileName(file.originalname),
+                file.mimetype || null,
+                Number(file.size || 0)
+            ]);
+        }
+
+        await client.query('COMMIT');
+        committed = true;
+
+        for (const oldFileUrl of oldFiles) {
+            await removeStoredUpload(oldFileUrl);
+        }
+
+        const studentRes = await pool.query(
+            'SELECT id, first_name FROM users WHERE id = $1',
+            [studentId]
+        );
+        const teacherRes = await pool.query(
+            'SELECT id, telegram_id, email FROM users WHERE id = $1',
+            [homeworkCheck.rows[0].created_by]
+        );
+        const studentName = studentRes.rows[0]?.first_name || 'Ученик';
+        const teacher = teacherRes.rows[0];
+        if (teacher) {
+            await sendUserNotification(teacher, {
+                subject: `Новое решение: ${homeworkCheck.rows[0].title}`,
+                text: `${studentName} отправил(а) решение домашнего задания «${homeworkCheck.rows[0].title}». Откройте личный кабинет для проверки: ${FRONTEND_URL}/dashboard`
             });
         }
 
-    try {
-        await pool.query(`
-            INSERT INTO submissions (homework_id, student_id, submission_link, submission_file_url, status)
-            VALUES ($1, $2, $3, $4, 'submitted')
-            ON CONFLICT (homework_id, student_id) 
-            DO UPDATE SET submission_link = EXCLUDED.submission_link, 
-                          submission_file_url = EXCLUDED.submission_file_url, 
-                          status = 'submitted',
-                          updated_at = CURRENT_TIMESTAMP
-        `, [homeworkId, studentId, link || null, fileUrl]);
+        try {
+            const parents = await getParentsForStudents([studentId]);
+            await Promise.all(parents.map(parent => sendUserNotification(parent, {
+                subject: 'Домашнее задание отправлено',
+                text: `Ученик ${studentName} отправил решение домашнего задания «${homeworkCheck.rows[0].title}». Статус доступен в родительском кабинете: ${FRONTEND_URL}/dashboard`
+            })));
+        } catch (parentNotifyError) {
+            console.error('Не удалось уведомить родителей об отправке решения:', parentNotifyError.message);
+        }
 
-        res.json({ success: true });
+        res.json({ success: true, filesCount: files.length });
     } catch (err) {
-        console.error(err);
+        if (!committed) {
+            if (client) {
+                try { await client.query('ROLLBACK'); } catch (_) {}
+            }
+            await removeUploadedFiles(files);
+        }
+        console.error('Ошибка отправки решения:', err);
+        if (committed) {
+            return res.status(200).json({
+                success: true,
+                filesCount: files.length,
+                message: 'Решение сохранено, но уведомления могли отправиться не всем адресатам.'
+            });
+        }
         res.status(500).json({ error: 'Ошибка отправки решения' });
+    } finally {
+        if (client) client.release();
     }
 });
 
@@ -2694,6 +3278,16 @@ app.post('/api/homework/review', authenticateToken, async (req, res) => {
             subject: status === 'checked' ? 'Домашнее задание принято' : 'Комментарий к домашнему заданию',
             text: messageText
         });
+
+        try {
+            const parents = await getParentsForStudents([studentId]);
+            await Promise.all(parents.map(parent => sendUserNotification(parent, {
+                subject: status === 'checked' ? 'Домашнее задание принято' : 'Домашнее задание требует исправления',
+                text: `Работа ученика проверена. ${messageText} Подробности доступны в родительском кабинете: ${FRONTEND_URL}/dashboard`
+            })));
+        } catch (parentNotifyError) {
+            console.error('Не удалось уведомить родителей о проверке работы:', parentNotifyError.message);
+        }
 
         res.json({
             success: true,

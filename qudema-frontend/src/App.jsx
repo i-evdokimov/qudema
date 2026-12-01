@@ -6,6 +6,23 @@ import { BrowserRouter as Router, Routes, Route, Link, useNavigate, Navigate, us
 import { Toaster, toast } from 'react-hot-toast';
 import './App.css';
 
+const MAX_UPLOAD_FILES = 10;
+const MAX_UPLOAD_FILE_BYTES = 100 * 1024 * 1024;
+const MAX_TOTAL_UPLOAD_BYTES = 300 * 1024 * 1024;
+
+function formatFileSize(bytes) {
+  const value = Number(bytes) || 0;
+  if (value < 1024 * 1024) return `${Math.max(1, Math.round(value / 1024))} КБ`;
+  return `${(value / (1024 * 1024)).toFixed(1)} МБ`;
+}
+
+function toDateTimeLocal(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+
 // Глобальный перехватчик токенов JWT
 axios.interceptors.request.use((config) => {
   const token = localStorage.getItem('qudema_jwt');
@@ -733,6 +750,11 @@ const ParentDashboard = () => {
                     >
                       📚 {hw.group_name}
                     </p>
+                    {(hw.teacher_files || []).map((file, index) => (
+                      <a key={file.id || file.file_url || index} href={file.file_url} target="_blank" rel="noreferrer" style={{ display: 'block', color: '#8b949e', fontSize: '12px', marginTop: '4px' }}>
+                        📎 {file.original_name || 'Файл задания'}
+                      </a>
+                    ))}
                   </div>
 
                   <strong
@@ -920,7 +942,9 @@ function DashboardPage({ user, setUser }) {
   const [hwTitle, setHwTitle] = useState('');
   const [hwDesc, setHwDesc] = useState('');
   const [hwDeadline, setHwDeadline] = useState('');
-  const [hwTeacherFile, setHwTeacherFile] = useState(null);
+  const [hwTeacherFiles, setHwTeacherFiles] = useState([]);
+  const [teacherHomeworks, setTeacherHomeworks] = useState([]);
+  const [editingHomework, setEditingHomework] = useState(null);
   const [createHwMessage, setCreateHwMessage] = useState('');
 
   const [tgCode, setTgCode] = useState('');
@@ -1079,6 +1103,20 @@ function DashboardPage({ user, setUser }) {
       console.error('Ошибка при получении списка студентов:', err);
     }
   }, [user]);
+
+  const fetchTeacherHomeworks = useCallback(async () => {
+    if (!user || user.role !== 'teacher') return;
+    try {
+      const response = await axios.get('/api/teacher/homeworks');
+      setTeacherHomeworks(response.data || []);
+    } catch (err) {
+      console.error('Ошибка при получении истории домашних заданий:', err);
+    }
+  }, [user]);
+
+  useEffect(() => {
+    fetchTeacherHomeworks();
+  }, [fetchTeacherHomeworks]);
 
   const fetchAvailableStudents = useCallback(async (groupId) => {
     if (!groupId || !user || user.role !== 'teacher') return;
@@ -1314,36 +1352,51 @@ function DashboardPage({ user, setUser }) {
     }));
   };
 
-  // Сдача ДЗ учеником
+  // Сдача ДЗ учеником с несколькими файлами.
   const handleSubmitSpecificHomework = async (e, homeworkId) => {
     e.preventDefault();
+    const formElement = e.currentTarget;
     const submissionData = activeSubmissions[homeworkId] || {};
+    const files = Array.isArray(submissionData.files)
+      ? submissionData.files
+      : (submissionData.file ? [submissionData.file] : []);
 
-    if (submissionData.file && submissionData.file.size > 10 * 1024 * 1024) {
-      toast.error('Файл слишком большой. Максимальный размер — 10 МБ.');
+    if (files.length > MAX_UPLOAD_FILES) {
+      toast.error('Можно прикрепить не более 10 файлов.');
       return;
     }
-    
-    if (!submissionData.link && !submissionData.file) {
-        toast.error('Прикрепите файл или вставьте ссылку!');
-        return;
+    if (files.some(file => file.size > MAX_UPLOAD_FILE_BYTES)) {
+      toast.error('Размер одного файла не должен превышать 100 МБ.');
+      return;
+    }
+    if (files.reduce((sum, file) => sum + file.size, 0) > MAX_TOTAL_UPLOAD_BYTES) {
+      toast.error('Общий размер файлов не должен превышать 300 МБ.');
+      return;
+    }
+
+    if (!submissionData.link && files.length === 0) {
+      toast.error('Прикрепите файлы или вставьте ссылку!');
+      return;
     }
 
     const formData = new FormData();
     formData.append('homeworkId', homeworkId);
     if (submissionData.link) formData.append('link', submissionData.link);
-    if (submissionData.file) formData.append('file', submissionData.file);
+    files.forEach(file => formData.append('files', file));
 
     try {
       await axios.post('/api/submissions/submit', formData);
       toast.success('Домашнее задание отправлено!');
-      
+      formElement.reset();
+      setActiveSubmissions(prev => ({ ...prev, [homeworkId]: { link: '', files: [] } }));
+
       const res = await axios.get('/api/student/homeworks');
       setStudentHomeworks(res.data);
     } catch (err) {
-      const errorMessage = err.response?.status === 413
-        ? 'Файл слишком большой. Максимальный размер — 10 МБ.'
-        : (err.response?.data?.error || 'Ошибка при отправке задания');
+      const errorMessage = err.response?.data?.error ||
+        (err.response?.status === 413
+          ? 'Размер файлов превышает допустимый лимит.'
+          : 'Ошибка при отправке задания');
       toast.error(errorMessage);
     }
   };
@@ -1378,14 +1431,22 @@ function DashboardPage({ user, setUser }) {
     }
   };
 
+  const validateHomeworkFiles = (files) => {
+    if (files.length > MAX_UPLOAD_FILES) return 'Можно прикрепить не более 10 файлов.';
+    if (files.some(file => file.size > MAX_UPLOAD_FILE_BYTES)) return 'Размер одного файла не должен превышать 100 МБ.';
+    if (files.reduce((sum, file) => sum + file.size, 0) > MAX_TOTAL_UPLOAD_BYTES) return 'Общий размер файлов не должен превышать 300 МБ.';
+    return '';
+  };
+
   const handleCreateHomework = async (e) => {
     e.preventDefault();
+    const formElement = e.currentTarget;
     setCreateHwMessage('');
 
-    if (hwTeacherFile && hwTeacherFile.size > 10 * 1024 * 1024) {
-      const message = 'Файл слишком большой. Максимальный размер — 10 МБ.';
-      setCreateHwMessage('❌ ' + message);
-      toast.error(message);
+    const validationError = validateHomeworkFiles(hwTeacherFiles);
+    if (validationError) {
+      setCreateHwMessage('❌ ' + validationError);
+      toast.error(validationError);
       return;
     }
 
@@ -1394,22 +1455,90 @@ function DashboardPage({ user, setUser }) {
     formData.append('title', hwTitle);
     formData.append('description', hwDesc);
     formData.append('deadline', hwDeadline);
-    if (hwTeacherFile) formData.append('file', hwTeacherFile);
+    hwTeacherFiles.forEach(file => formData.append('files', file));
 
     try {
-        await axios.post('/api/homeworks/create', formData);
-        setCreateHwMessage('✅ Задание успешно создано и отправлено ученикам!');
-        setHwTitle('');
-        setHwDesc('');
-        setHwDeadline('');
-        setHwTeacherFile(null);
-        fetchStudents();
+      await axios.post('/api/homeworks/create', formData);
+      setCreateHwMessage('✅ Задание успешно создано и отправлено ученикам!');
+      setHwTitle('');
+      setHwDesc('');
+      setHwDeadline('');
+      setHwTeacherFiles([]);
+      formElement.reset();
+      await Promise.all([fetchStudents(), fetchTeacherHomeworks()]);
     } catch (err) {
-        const errorMessage = err.response?.status === 413
-          ? 'Файл слишком большой. Максимальный размер — 10 МБ.'
-          : (err.response?.data?.error || 'Ошибка при создании задания');
-        setCreateHwMessage('❌ ' + errorMessage);
-        toast.error(errorMessage);
+      const errorMessage = err.response?.data?.error ||
+        (err.response?.status === 413
+          ? 'Размер файлов превышает допустимый лимит.'
+          : 'Ошибка при создании задания');
+      setCreateHwMessage('❌ ' + errorMessage);
+      toast.error(errorMessage);
+    }
+  };
+
+  const beginEditHomework = (homework) => {
+    setEditingHomework({
+      id: homework.id,
+      title: homework.title || '',
+      description: homework.description || '',
+      deadline: toDateTimeLocal(homework.deadline),
+      files: [],
+      removeAttachmentIds: []
+    });
+  };
+
+  const handleEditHomeworkChange = (field, value) => {
+    setEditingHomework(prev => prev ? { ...prev, [field]: value } : prev);
+  };
+
+  const toggleRemoveHomeworkAttachment = (attachmentId) => {
+    setEditingHomework(prev => {
+      if (!prev) return prev;
+      const current = prev.removeAttachmentIds || [];
+      const exists = current.includes(attachmentId);
+      return {
+        ...prev,
+        removeAttachmentIds: exists
+          ? current.filter(id => id !== attachmentId)
+          : [...current, attachmentId]
+      };
+    });
+  };
+
+  const handleSaveHomeworkEdit = async (e) => {
+    e.preventDefault();
+    if (!editingHomework) return;
+
+    const validationError = validateHomeworkFiles(editingHomework.files || []);
+    if (validationError) {
+      toast.error(validationError);
+      return;
+    }
+
+    const currentHomework = teacherHomeworks.find(item => Number(item.id) === Number(editingHomework.id));
+    const removeIds = editingHomework.removeAttachmentIds || [];
+    const keptFileCount = (currentHomework?.attachments || []).filter(file =>
+      !file.id || !removeIds.includes(Number(file.id))
+    ).length;
+    if (keptFileCount + (editingHomework.files || []).length > MAX_UPLOAD_FILES) {
+      toast.error(`В задании может быть не более ${MAX_UPLOAD_FILES} файлов. Удалите лишние вложения или выберите меньше новых файлов.`);
+      return;
+    }
+
+    const formData = new FormData();
+    formData.append('title', editingHomework.title);
+    formData.append('description', editingHomework.description);
+    formData.append('deadline', editingHomework.deadline);
+    formData.append('removeAttachmentIds', JSON.stringify(editingHomework.removeAttachmentIds || []));
+    (editingHomework.files || []).forEach(file => formData.append('files', file));
+
+    try {
+      await axios.patch(`/api/teacher/homeworks/${editingHomework.id}`, formData);
+      toast.success('Задание обновлено');
+      setEditingHomework(null);
+      await Promise.all([fetchTeacherHomeworks(), fetchStudents()]);
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Не удалось обновить задание');
     }
   };
 
@@ -1631,12 +1760,21 @@ function DashboardPage({ user, setUser }) {
               </div>
 
               <div style={{ flex: 1 }}>
-                <p style={{ margin: '0 0 5px 0', color: '#c9d1d9', fontSize: '14px' }}>Прикрепить файл (опционально):</p>
-                <input 
-                  type="file" 
-                  onChange={(e) => setHwTeacherFile(e.target.files[0])}
+                <p style={{ margin: '0 0 5px 0', color: '#c9d1d9', fontSize: '14px' }}>Прикрепить файлы (необязательно):</p>
+                <input
+                  type="file"
+                  multiple
+                  onChange={(e) => setHwTeacherFiles(Array.from(e.target.files || []))}
                   style={{ color: '#8b949e', marginTop: '10px' }}
                 />
+                <small style={{ color: '#8b949e', display: 'block', marginTop: '6px' }}>
+                  До 10 файлов, до 100 МБ каждый, общий размер — до 300 МБ.
+                </small>
+                {hwTeacherFiles.length > 0 && (
+                  <small style={{ color: '#c9d1d9', display: 'block', marginTop: '5px' }}>
+                    Выбрано: {hwTeacherFiles.length} файл(ов), {formatFileSize(hwTeacherFiles.reduce((sum, file) => sum + file.size, 0))}
+                  </small>
+                )}
               </div>
             </div>
 
@@ -1645,6 +1783,68 @@ function DashboardPage({ user, setUser }) {
             </button>
           </form>
           {createHwMessage && <p style={{ marginTop: '15px', color: createHwMessage.startsWith('❌') ? '#ff7b72' : '#3fb950', fontWeight: 'bold' }}>{createHwMessage}</p>}
+        </div>
+
+        {/* История и редактирование заданий преподавателя */}
+        <div className="glass-card" style={{ marginBottom: '40px' }}>
+          <h3 style={{ marginTop: 0, color: '#fff' }}>📚 История домашних заданий</h3>
+          {teacherHomeworks.length === 0 ? (
+            <p style={{ color: '#8b949e' }}>Вы ещё не публиковали задания.</p>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              {teacherHomeworks.map(homework => (
+                <div key={homework.id} style={{ padding: '15px', borderRadius: '10px', background: 'rgba(255,255,255,0.025)', border: '1px solid rgba(255,255,255,0.07)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap' }}>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <strong style={{ color: '#58a6ff' }}>{homework.title}</strong>
+                      <p style={{ color: '#d29922', fontSize: '12px', margin: '5px 0' }}>{homework.group_name}</p>
+                      {homework.deadline && <p style={{ color: '#8b949e', fontSize: '12px', margin: '4px 0' }}>Дедлайн: {new Date(homework.deadline).toLocaleString('ru-RU')}</p>}
+                      {homework.description && <p style={{ color: '#c9d1d9', fontSize: '13px', margin: '8px 0' }}>{homework.description}</p>}
+                      {(homework.attachments || []).map(file => (
+                        <a key={file.id || file.file_url} href={file.file_url} target="_blank" rel="noreferrer" style={{ display: 'block', color: '#8b949e', fontSize: '12px', marginTop: '4px' }}>
+                          📎 {file.original_name || 'Файл задания'}{file.size_bytes ? ` · ${formatFileSize(file.size_bytes)}` : ''}
+                        </a>
+                      ))}
+                    </div>
+                    <button type="button" className="btn btn-primary" onClick={() => beginEditHomework(homework)} style={{ padding: '7px 12px', fontSize: '13px' }}>
+                      Редактировать
+                    </button>
+                  </div>
+
+                  {editingHomework?.id === homework.id && (
+                    <form onSubmit={handleSaveHomeworkEdit} style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '15px', paddingTop: '15px', borderTop: '1px solid rgba(255,255,255,0.08)' }}>
+                      <input className="premium-input" type="text" value={editingHomework.title} onChange={e => handleEditHomeworkChange('title', e.target.value)} placeholder="Название задания" required maxLength={250} />
+                      <textarea className="premium-input" value={editingHomework.description} onChange={e => handleEditHomeworkChange('description', e.target.value)} placeholder="Описание задания" style={{ minHeight: '75px', resize: 'vertical' }} />
+                      <label style={{ color: '#c9d1d9', fontSize: '13px' }}>
+                        Дедлайн
+                        <input className="premium-input" type="datetime-local" value={editingHomework.deadline} onChange={e => handleEditHomeworkChange('deadline', e.target.value)} style={{ display: 'block', width: '100%', marginTop: '5px', boxSizing: 'border-box' }} />
+                      </label>
+                      {(homework.attachments || []).length > 0 && (
+                        <div>
+                          <p style={{ color: '#c9d1d9', fontSize: '13px', margin: '4px 0 8px' }}>Существующие файлы (отметьте, что удалить):</p>
+                          {(homework.attachments || []).map(file => (
+                            <label key={file.id || file.file_url} style={{ display: 'flex', gap: '8px', alignItems: 'center', color: '#c9d1d9', fontSize: '12px', marginBottom: '6px' }}>
+                              {file.id ? <input type="checkbox" checked={(editingHomework.removeAttachmentIds || []).includes(Number(file.id))} onChange={() => toggleRemoveHomeworkAttachment(Number(file.id))} /> : <span />}
+                              <span style={{ textDecoration: (editingHomework.removeAttachmentIds || []).includes(Number(file.id)) ? 'line-through' : 'none' }}>{file.original_name || 'Файл задания'}</span>
+                            </label>
+                          ))}
+                        </div>
+                      )}
+                      <label style={{ color: '#c9d1d9', fontSize: '13px' }}>
+                        Добавить файлы
+                        <input type="file" multiple onChange={e => handleEditHomeworkChange('files', Array.from(e.target.files || []))} style={{ display: 'block', marginTop: '6px', color: '#8b949e' }} />
+                      </label>
+                      {(editingHomework.files || []).length > 0 && <small style={{ color: '#8b949e' }}>Новых файлов: {editingHomework.files.length}, {formatFileSize(editingHomework.files.reduce((sum, file) => sum + file.size, 0))}</small>}
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        <button type="submit" className="btn btn-success" style={{ padding: '8px 14px' }}>Сохранить изменения</button>
+                        <button type="button" className="btn" onClick={() => setEditingHomework(null)} style={{ padding: '8px 14px', background: 'rgba(255,255,255,0.1)', color: '#fff' }}>Отмена</button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* ГРУППЫ И УЧЕНИКИ */}
@@ -2108,14 +2308,21 @@ function DashboardPage({ user, setUser }) {
 
                                 {!hw.status ||
                                 hw.status === 'rejected' ? (
-                                  <span
-                                    style={{
-                                      color: '#ff7b72',
-                                      fontSize: '13px'
-                                    }}
-                                  >
-                                    Не сдано / Отклонено ❌
-                                  </span>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                                    <span
+                                      style={{
+                                        color: '#ff7b72',
+                                        fontSize: '13px'
+                                      }}
+                                    >
+                                      Не сдано / Отклонено ❌
+                                    </span>
+                                    {(hw.student_files || []).map((file, index) => (
+                                      <a key={file.id || file.file_url || index} href={file.file_url} target="_blank" rel="noreferrer" style={{ color: '#58a6ff', fontSize: '12px' }}>
+                                        📎 {file.original_name || `Файл решения ${index + 1}`}
+                                      </a>
+                                    ))}
+                                  </div>
                                 ) : hw.status === 'checked' ? (
                                   <div>
                                     <span
@@ -2130,13 +2337,9 @@ function DashboardPage({ user, setUser }) {
 
                                     <br />
 
-                                    {(hw.submission_link ||
-                                      hw.student_file) && (
+                                    {hw.submission_link && (
                                       <a
-                                        href={
-                                          hw.submission_link ||
-                                          hw.student_file
-                                        }
+                                        href={hw.submission_link}
                                         target="_blank"
                                         rel="noreferrer"
                                         style={{
@@ -2145,9 +2348,14 @@ function DashboardPage({ user, setUser }) {
                                           textDecoration: 'none'
                                         }}
                                       >
-                                        🔗 Открыть работу
+                                        🔗 Открыть ссылку на работу
                                       </a>
                                     )}
+                                    {(hw.student_files || []).map((file, index) => (
+                                      <a key={file.id || file.file_url || index} href={file.file_url} target="_blank" rel="noreferrer" style={{ display: 'block', color: '#8b949e', fontSize: '12px', marginTop: '4px' }}>
+                                        📎 {file.original_name || `Файл решения ${index + 1}`}
+                                      </a>
+                                    ))}
                                   </div>
                                 ) : (
                                   <div
@@ -2157,13 +2365,9 @@ function DashboardPage({ user, setUser }) {
                                       gap: '8px'
                                     }}
                                   >
-                                    {(hw.submission_link ||
-                                      hw.student_file) && (
+                                    {hw.submission_link && (
                                       <a
-                                        href={
-                                          hw.submission_link ||
-                                          hw.student_file
-                                        }
+                                        href={hw.submission_link}
                                         target="_blank"
                                         rel="noreferrer"
                                         style={{
@@ -2172,9 +2376,20 @@ function DashboardPage({ user, setUser }) {
                                           fontSize: '13px'
                                         }}
                                       >
-                                        🔗 Открыть решение
+                                        🔗 Открыть ссылку на решение
                                       </a>
                                     )}
+                                    {(hw.student_files || []).map((file, index) => (
+                                      <a
+                                        key={file.id || file.file_url || index}
+                                        href={file.file_url}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        style={{ color: '#58a6ff', textDecoration: 'none', fontSize: '12px' }}
+                                      >
+                                        📎 {file.original_name || `Файл решения ${index + 1}`}
+                                      </a>
+                                    ))}
 
                                     <input
                                       type="text"
@@ -2557,10 +2772,14 @@ function DashboardPage({ user, setUser }) {
                         <h4 style={{ margin: '0 0 10px 0', color: '#58a6ff', fontSize: '18px' }}>{hw.title}</h4>
                         <p style={{ margin: '0 0 15px 0', color: '#c9d1d9', fontSize: '14px', lineHeight: '1.5' }}>{hw.description}</p>
                         
-                        {hw.teacher_file && (
-                            <a href={hw.teacher_file} target="_blank" rel="noreferrer" style={{ display: 'inline-block', marginBottom: '15px', color: '#d29922', textDecoration: 'none', fontSize: '14px' }}>
-                                📎 Скачать прикрепленный файл задания
-                            </a>
+                        {(hw.teacher_files?.length > 0 || hw.teacher_file) && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '15px' }}>
+                                {(hw.teacher_files?.length ? hw.teacher_files : [{ file_url: hw.teacher_file, original_name: 'Файл задания' }]).map((file, index) => (
+                                    <a key={file.id || file.file_url || index} href={file.file_url} target="_blank" rel="noreferrer" style={{ color: '#d29922', textDecoration: 'none', fontSize: '14px' }}>
+                                        📎 {file.original_name || `Файл задания ${index + 1}`}
+                                    </a>
+                                ))}
+                            </div>
                         )}
 
                         {(!hw.status || hw.status === 'rejected') && (
@@ -2572,13 +2791,18 @@ function DashboardPage({ user, setUser }) {
                                     onChange={(e) => handleSubmissionChange(hw.homework_id, 'link', e.target.value)}
                                     className="premium-input"
                                 />
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                                    <input 
-                                        type="file" 
-                                        onChange={(e) => handleSubmissionChange(hw.homework_id, 'file', e.target.files[0])}
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                                    <input
+                                        type="file"
+                                        multiple
+                                        onChange={(e) => handleSubmissionChange(hw.homework_id, 'files', Array.from(e.target.files || []))}
                                         style={{ color: '#8b949e' }}
                                     />
-                                    <button type="submit" className="btn btn-primary" style={{ padding: '8px 15px', fontSize: '14px' }}>Отправить</button>
+                                    <small style={{ color: '#8b949e' }}>До 10 файлов, до 100 МБ каждый, общий размер — до 300 МБ.</small>
+                                    {(activeSubmissions[hw.homework_id]?.files || []).length > 0 && (
+                                      <small style={{ color: '#c9d1d9' }}>Выбрано: {activeSubmissions[hw.homework_id].files.length}, {formatFileSize(activeSubmissions[hw.homework_id].files.reduce((sum, file) => sum + file.size, 0))}</small>
+                                    )}
+                                    <button type="submit" className="btn btn-primary" style={{ alignSelf: 'flex-start', padding: '8px 15px', fontSize: '14px' }}>Отправить</button>
                                 </div>
                             </form>
                         )}
